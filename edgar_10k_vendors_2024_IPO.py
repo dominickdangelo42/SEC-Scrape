@@ -16,7 +16,11 @@ import json
 import csv
 import sys
 import logging
+import argparse
+import pickle
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 CURRENT_YEAR = datetime.now(timezone.utc).year
 
 from typing import Dict, List, Tuple, Optional
@@ -32,12 +36,33 @@ SEC_BASE = "https://data.sec.gov"
 ARCHIVES_BASE = "https://www.sec.gov/Archives"
 RATE_LIMIT_SECONDS = 0.22   # be nice to SEC; keep below their limits
 
-INPUT_TICKERS_PATH = "IPO_Tickers.txt"
+INPUT_TICKERS_PATH = "Cursor_IPO_Tickers.txt"
 OUTPUT_XLSX = "vendor_scan_results.xlsx"
 OUTPUT_CSV = "vendor_scan_results.csv"
+CACHE_DIR = "cache"
+CACHE_EXPIRY_HOURS = 24
 
 START_YEAR = 2019
 # FIX: removed duplicate/deprecated CURRENT_YEAR = datetime.utcnow().year
+
+# Analysis configuration modes
+ANALYSIS_MODES = {
+    "ipo_only": {
+        "include_ipo": True,
+        "include_annual": False,
+        "output_suffix": "_ipo"
+    },
+    "annual_only": {
+        "include_ipo": False,
+        "include_annual": True,
+        "output_suffix": "_annual"
+    },
+    "full_analysis": {
+        "include_ipo": True,
+        "include_annual": True,
+        "output_suffix": "_full"
+    }
+}
 
 # Vendor regex fingerprints (case-insensitive)
 VENDOR_PATTERNS = {
@@ -114,6 +139,54 @@ class SECClient:
         return self._get(url).content
 
 client = SECClient(USER_AGENT)
+
+# ----------------------- CACHING ----------------------------
+
+class FilingCache:
+    def __init__(self, cache_dir: str = CACHE_DIR, expiry_hours: int = CACHE_EXPIRY_HOURS):
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(exist_ok=True)
+        self.expiry_seconds = expiry_hours * 3600
+    
+    def _get_cache_path(self, cik: str) -> Path:
+        return self.cache_dir / f"filings_{cik}.pkl"
+    
+    def get_filings(self, cik: str) -> Optional[List[Dict]]:
+        """Get cached filings if they exist and are not expired."""
+        cache_path = self._get_cache_path(cik)
+        if not cache_path.exists():
+            return None
+        
+        try:
+            with open(cache_path, 'rb') as f:
+                cache_data = pickle.load(f)
+            
+            # Check if cache is expired
+            if time.time() - cache_data['timestamp'] > self.expiry_seconds:
+                cache_path.unlink()  # Remove expired cache
+                return None
+            
+            logging.info(f"Using cached filings for CIK {cik}")
+            return cache_data['filings']
+        except Exception as e:
+            logging.warning(f"Failed to load cache for CIK {cik}: {e}")
+            return None
+    
+    def store_filings(self, cik: str, filings: List[Dict]):
+        """Store filings in cache with timestamp."""
+        cache_path = self._get_cache_path(cik)
+        try:
+            cache_data = {
+                'timestamp': time.time(),
+                'filings': filings
+            }
+            with open(cache_path, 'wb') as f:
+                pickle.dump(cache_data, f)
+            logging.info(f"Cached filings for CIK {cik}")
+        except Exception as e:
+            logging.warning(f"Failed to cache filings for CIK {cik}: {e}")
+
+filing_cache = FilingCache()
 
 def check_sec_connectivity():
     """Helpful sanity check before we do real work."""
@@ -215,7 +288,14 @@ def get_all_filings_for_cik(cik_str: str) -> List[Dict]:
     """
     Pull the main submissions JSON + each historical *-submissions-YYYY.json
     listed in 'filings.files'. Only parse the 'recent' block from each.
+    Uses caching to avoid re-fetching the same data.
     """
+    # Check cache first (if caching is enabled)
+    if filing_cache is not None:
+        cached_filings = filing_cache.get_filings(cik_str)
+        if cached_filings is not None:
+            return cached_filings
+    
     url = f"{SEC_BASE}/submissions/CIK{cik_str}.json"
     try:
         data = client.get_json(url)
@@ -241,6 +321,10 @@ def get_all_filings_for_cik(cik_str: str) -> List[Dict]:
     uniq = {(f["accessionNumber"], f["form"]): f for f in filings if f.get("accessionNumber") and f.get("form")}
     filings = list(uniq.values())
     filings.sort(key=lambda x: x.get("filingDate") or "1900-01-01")
+    
+    # Cache the results (if caching is enabled)
+    if filing_cache is not None:
+        filing_cache.store_filings(cik_str, filings)
     return filings
 
 def filter_by_forms(filings: List[Dict], forms: List[str]) -> List[Dict]:
@@ -414,59 +498,182 @@ def detect_annual_vendor_for_year(cik_str: str, filings: List[Dict], year: int) 
         label = f"{label} ({base_form})" if label != "Unknown" else f"Unknown ({base_form})"
     return label, evidence
 
+# ----------------------- COMMAND LINE ARGS ------------------
+
+def parse_arguments():
+    """Parse command line arguments for different analysis modes."""
+    parser = argparse.ArgumentParser(
+        description="SEC Filing Vendor Detection Tool",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python edgar_10k_vendors_2024_IPO.py                    # Full analysis (default)
+  python edgar_10k_vendors_2024_IPO.py --ipo-only         # IPO analysis only
+  python edgar_10k_vendors_2024_IPO.py --annual-only      # Annual filings only
+  python edgar_10k_vendors_2024_IPO.py --start-year 2020  # Start from 2020
+  python edgar_10k_vendors_2024_IPO.py --max-workers 4    # Use 4 parallel workers
+  python edgar_10k_vendors_2024_IPO.py --no-cache         # Disable caching
+        """
+    )
+    
+    # Analysis mode arguments (mutually exclusive)
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument('--ipo-only', action='store_true',
+                           help='Analyze IPO filings only')
+    mode_group.add_argument('--annual-only', action='store_true',
+                           help='Analyze annual filings only')
+    
+    # Configuration arguments
+    parser.add_argument('--start-year', type=int, default=START_YEAR,
+                       help=f'Start year for annual analysis (default: {START_YEAR})')
+    parser.add_argument('--max-workers', type=int, default=3,
+                       help='Maximum number of parallel workers (default: 3)')
+    parser.add_argument('--no-cache', action='store_true',
+                       help='Disable caching of filing data')
+    parser.add_argument('--input-file', default=INPUT_TICKERS_PATH,
+                       help=f'Input ticker file (default: {INPUT_TICKERS_PATH})')
+    parser.add_argument('--output-prefix', default='vendor_scan_results',
+                       help='Output file prefix (default: vendor_scan_results)')
+    
+    return parser.parse_args()
+
+# ----------------------- PARALLEL PROCESSING -----------------
+
+def process_single_ticker(ticker: str, ticker_map: Dict[str, str], config: Dict) -> Dict:
+    """Process a single ticker and return results row."""
+    cik = ticker_map.get(ticker)
+    if not cik:
+        row = {"Ticker": ticker, "S1/F1 filer used": "Unknown (CIK not found)"}
+        if config["include_annual"]:
+            for y in range(config["start_year"], CURRENT_YEAR + 1):
+                row[str(y)] = "Unknown"
+        return row
+    
+    logging.info(f"Processing {ticker} (CIK {cik}) ...")
+    filings = get_all_filings_for_cik(cik)
+    if not filings:
+        row = {"Ticker": ticker, "S1/F1 filer used": "Unknown (no filings)"}
+        if config["include_annual"]:
+            for y in range(config["start_year"], CURRENT_YEAR + 1):
+                row[str(y)] = "Unknown"
+        return row
+    
+    row = {"Ticker": ticker}
+    
+    # IPO vendor analysis
+    if config["include_ipo"]:
+        ipo_vendor, _, _, _ = detect_ipo_vendor(cik, filings)
+        row["S1/F1 filer used"] = (ipo_vendor or "Unknown")
+    
+    # Annual vendor analysis
+    if config["include_annual"]:
+        for y in range(config["start_year"], CURRENT_YEAR + 1):
+            label, _ = detect_annual_vendor_for_year(cik, filings, y)
+            row[str(y)] = label
+    
+    return row
+
+def process_tickers_parallel(tickers: List[str], ticker_map: Dict[str, str], 
+                           config: Dict, max_workers: int = 3) -> List[Dict]:
+    """Process tickers in parallel with rate limiting."""
+    rows = []
+    
+    # Use ThreadPoolExecutor for I/O bound operations
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        # Submit all tasks
+        future_to_ticker = {
+            executor.submit(process_single_ticker, ticker, ticker_map, config): ticker
+            for ticker in tickers
+        }
+        
+        # Collect results as they complete
+        for future in as_completed(future_to_ticker):
+            ticker = future_to_ticker[future]
+            try:
+                result = future.result()
+                rows.append(result)
+                logging.info(f"Completed processing {ticker}")
+            except Exception as e:
+                logging.error(f"Error processing {ticker}: {e}")
+                # Add error row
+                error_row = {"Ticker": ticker, "S1/F1 filer used": f"Error: {str(e)}"}
+                if config["include_annual"]:
+                    for y in range(config["start_year"], CURRENT_YEAR + 1):
+                        error_row[str(y)] = "Error"
+                rows.append(error_row)
+    
+    return rows
+
 # ----------------------- MAIN PIPELINE ----------------------
 
 def main():
+    # Parse command line arguments
+    args = parse_arguments()
+    
+    # Validate USER_AGENT
     if "@" not in USER_AGENT or "Dominick" not in USER_AGENT and "@" not in USER_AGENT:
         logging.warning("Make sure USER_AGENT includes your real name + email (per SEC guidance).")
 
+    # Disable caching if requested
+    global filing_cache
+    if args.no_cache:
+        filing_cache = None
+        logging.info("Caching disabled")
+
     check_sec_connectivity()
 
-    tickers = read_tickers(INPUT_TICKERS_PATH)
-    logging.info(f"Loaded {len(tickers)} tickers from {INPUT_TICKERS_PATH}")
+    # Load tickers
+    tickers = read_tickers(args.input_file)
+    logging.info(f"Loaded {len(tickers)} tickers from {args.input_file}")
 
+    # Determine analysis configuration
+    if args.ipo_only:
+        config = ANALYSIS_MODES["ipo_only"]
+    elif args.annual_only:
+        config = ANALYSIS_MODES["annual_only"]
+    else:
+        config = ANALYSIS_MODES["full_analysis"]
+    
+    # Override start year if specified
+    config["start_year"] = args.start_year
+    
+    logging.info(f"Analysis mode: {config}")
+
+    # Fetch ticker mapping
     ticker_map = fetch_ticker_map()
     missing = [t for t in tickers if t not in ticker_map]
     if missing:
         logging.warning(f"Tickers not found in SEC mapping (will be skipped): {missing}")
 
-    rows = []
-    year_cols = [str(y) for y in range(START_YEAR, CURRENT_YEAR + 1)]
+    # Filter out missing tickers
+    valid_tickers = [t for t in tickers if t in ticker_map]
+    logging.info(f"Processing {len(valid_tickers)} valid tickers")
 
-    for t in tickers:
-        cik = ticker_map.get(t)
-        if not cik:
-            row = {"Ticker": t, "S1/F1 filer used": "Unknown (CIK not found)"}
-            for y in year_cols: row[y] = "Unknown"
-            rows.append(row)
-            logging.warning(f"Skipping {t}: CIK not found.")
-            continue
+    # Process tickers in parallel
+    logging.info(f"Starting parallel processing with {args.max_workers} workers...")
+    rows = process_tickers_parallel(valid_tickers, ticker_map, config, args.max_workers)
 
-        logging.info(f"Processing {t} (CIK {cik}) ...")
-        filings = get_all_filings_for_cik(cik)
-        if not filings:
-            row = {"Ticker": t, "S1/F1 filer used": "Unknown (no filings)"}
-            for y in year_cols: row[y] = "Unknown"
-            rows.append(row)
-            logging.warning(f"No filings found for {t} ({cik})")
-            continue
+    # Build output columns
+    output_columns = ["Ticker"]
+    if config["include_ipo"]:
+        output_columns.append("S1/F1 filer used")
+    if config["include_annual"]:
+        year_cols = [str(y) for y in range(config["start_year"], CURRENT_YEAR + 1)]
+        output_columns.extend(year_cols)
 
-        # IPO vendor
-        ipo_vendor, _, _, _ = detect_ipo_vendor(cik, filings)
-        row = {"Ticker": t, "S1/F1 filer used": (ipo_vendor or "Unknown")}
+    # Create DataFrame and save results
+    df = pd.DataFrame(rows, columns=output_columns)
+    
+    # Generate output filenames with suffix
+    suffix = config["output_suffix"]
+    output_xlsx = f"{args.output_prefix}{suffix}.xlsx"
+    output_csv = f"{args.output_prefix}{suffix}.csv"
+    
+    df.to_excel(output_xlsx, index=False)
+    df.to_csv(output_csv, index=False, quoting=csv.QUOTE_MINIMAL)
 
-        # Annual vendors since 2019
-        for y in range(START_YEAR, CURRENT_YEAR + 1):
-            label, _ = detect_annual_vendor_for_year(cik, filings, y)
-            row[str(y)] = label
-
-        rows.append(row)
-
-    df = pd.DataFrame(rows, columns=["Ticker", "S1/F1 filer used"] + year_cols)
-    df.to_excel(OUTPUT_XLSX, index=False)
-    df.to_csv(OUTPUT_CSV, index=False, quoting=csv.QUOTE_MINIMAL)
-
-    logging.info(f"Done. Wrote {OUTPUT_XLSX} and {OUTPUT_CSV}")
+    logging.info(f"Done. Wrote {output_xlsx} and {output_csv}")
+    logging.info(f"Processed {len(rows)} companies successfully")
 
 if __name__ == "__main__":
     main()
