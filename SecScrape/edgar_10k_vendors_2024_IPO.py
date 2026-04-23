@@ -611,7 +611,7 @@ def main():
     args = parse_arguments()
     
     # Validate USER_AGENT
-    if "@" not in USER_AGENT or "Dominick" not in USER_AGENT and "@" not in USER_AGENT:
+    if "@" not in USER_AGENT or "Dominick" not in USER_AGENT:
         logging.warning("Make sure USER_AGENT includes your real name + email (per SEC guidance).")
 
     # Disable caching if requested

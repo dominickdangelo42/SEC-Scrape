@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Scraper cache (regenerable, 24h TTL)
+cache/
+
+# Outputs
+vendor_scan_results*.xlsx
+vendor_scan_results*.csv
+
+# OS
+.DS_Store
+Thumbs.db
